@@ -52,6 +52,7 @@ type Machine struct {
 	vmiInstance    *kubevirtv1.VirtualMachineInstance
 	vmInstance     *kubevirtv1.VirtualMachine
 	dataVolumes    []*cdiv1.DataVolume
+	pvcs           []*corev1.PersistentVolumeClaim
 
 	sshKeys            *ssh.ClusterNodeSshKeys
 	getCommandExecutor func(string, *ssh.ClusterNodeSshKeys) ssh.VMCommandExecutor
@@ -67,6 +68,7 @@ func NewMachine(ctx *context.MachineContext, client client.Client, namespace str
 		vmInstance:         nil,
 		sshKeys:            sshKeys,
 		dataVolumes:        nil,
+		pvcs:               nil,
 		getCommandExecutor: ssh.NewVMCommandExecutor,
 	}
 
@@ -106,6 +108,11 @@ func NewMachine(ctx *context.MachineContext, client client.Client, namespace str
 				machine.dataVolumes = append(machine.dataVolumes, dv)
 			}
 		}
+	}
+
+	// Discover existing PVCs that belong to this machine
+	if err := machine.discoverPVCs(ctx.Context, client, namespace); err != nil {
+		return nil, err
 	}
 
 	return machine, nil
@@ -181,7 +188,47 @@ func (m *Machine) Exists() bool {
 func (m *Machine) Create(ctx gocontext.Context) error {
 	m.machineContext.Logger.Info(fmt.Sprintf("Creating VM with role '%s'...", nodeRole(m.machineContext)))
 
+	// Step 1: Create PVCs if volumeClaimTemplates are defined and no existing PVCs found
+	if len(m.machineContext.KubevirtMachine.Spec.VolumeClaimTemplates) > 0 && len(m.pvcs) == 0 {
+		m.machineContext.Logger.Info("Creating PVCs from volumeClaimTemplates", "count", len(m.machineContext.KubevirtMachine.Spec.VolumeClaimTemplates))
+		
+		// Create PVCs from templates
+		pvcTemplates, err := createPersistentVolumeClaims(m.machineContext, m.client, m.namespace)
+		if err != nil {
+			return fmt.Errorf("failed to create PVCs from templates: %w", err)
+		}
+		
+		// Actually create the PVCs in Kubernetes
+		for _, pvc := range pvcTemplates {
+			if err := m.client.Create(ctx, pvc); err != nil {
+				if !apierrors.IsAlreadyExists(err) {
+					// Cleanup: attempt to delete any PVCs we successfully created
+					m.cleanupCreatedPVCs(ctx, pvcTemplates)
+					return fmt.Errorf("failed to create PVC %s: %w", pvc.Name, err)
+				}
+				// PVC already exists, fetch it
+				existing := &corev1.PersistentVolumeClaim{}
+				namespacedName := types.NamespacedName{Name: pvc.Name, Namespace: pvc.Namespace}
+				if err := m.client.Get(ctx, namespacedName, existing); err != nil {
+					return fmt.Errorf("failed to get existing PVC %s: %w", pvc.Name, err)
+				}
+				m.pvcs = append(m.pvcs, existing)
+			} else {
+				m.pvcs = append(m.pvcs, pvc)
+			}
+		}
+		
+		m.machineContext.Logger.Info("Successfully created/found PVCs", "count", len(m.pvcs))
+	}
+
+	// Step 2: Create the VM
 	virtualMachine := newVirtualMachineFromKubevirtMachine(m.machineContext, m.namespace)
+	
+	// Step 3: Attach PVCs to VM if they exist
+	if len(m.pvcs) > 0 {
+		attachPersistentVolumeClaims(virtualMachine, m.pvcs)
+		m.machineContext.Logger.Info("Attached PVCs to VM", "count", len(m.pvcs))
+	}
 
 	mutateFn := func() (err error) {
 		if virtualMachine.Labels == nil {
@@ -596,4 +643,43 @@ type writer struct {
 func (w writer) Write(p []byte) (n int, err error) {
 	w.logFunc(string(p))
 	return len(p), nil
+}
+
+// discoverPVCs discovers existing PVCs that belong to this machine
+func (m *Machine) discoverPVCs(ctx gocontext.Context, client client.Client, namespace string) error {
+	if len(m.machineContext.KubevirtMachine.Spec.VolumeClaimTemplates) == 0 {
+		return nil // No volumeClaimTemplates defined
+	}
+
+	// List all PVCs in the namespace and filter by machine name
+	pvcList := &corev1.PersistentVolumeClaimList{}
+	if err := client.List(ctx, pvcList); err != nil {
+		return fmt.Errorf("failed to list PVCs: %w", err)
+	}
+
+	// Store found PVCs that belong to this machine
+	for i := range pvcList.Items {
+		pvc := &pvcList.Items[i]
+		// Filter by namespace and machine
+		if pvc.Namespace == namespace {
+			// Verify this PVC belongs to our machine by checking owner annotation
+			if owner, exists := pvc.Annotations[infrav1.PVCOwnerAnnotation]; exists && owner == m.machineContext.KubevirtMachine.Name {
+				m.pvcs = append(m.pvcs, pvc)
+			}
+		}
+	}
+
+	m.machineContext.Logger.Info("Discovered PVCs for machine", "count", len(m.pvcs), "machine", m.machineContext.KubevirtMachine.Name)
+	return nil
+}
+
+// cleanupCreatedPVCs attempts to delete PVCs that were created but VM creation failed
+func (m *Machine) cleanupCreatedPVCs(ctx gocontext.Context, pvcs []*corev1.PersistentVolumeClaim) {
+	for _, pvc := range pvcs {
+		if err := m.client.Delete(ctx, pvc); err != nil {
+			m.machineContext.Logger.Error(err, "Failed to cleanup PVC during rollback", "pvc", pvc.Name)
+		} else {
+			m.machineContext.Logger.Info("Cleaned up PVC during rollback", "pvc", pvc.Name)
+		}
+	}
 }
