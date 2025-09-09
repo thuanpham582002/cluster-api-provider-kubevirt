@@ -28,6 +28,27 @@ const (
 	// MachineFinalizer allows ReconcileKubevirtMachine to clean up resources associated with machine before
 	// removing it from the apiserver.
 	MachineFinalizer = "kubevirtmachine.infrastructure.cluster.x-k8s.io"
+
+	// StableIndexAnnotation is used to track the assigned stable index for a machine
+	StableIndexAnnotation = "infrastructure.cluster.x-k8s.io/stable-index"
+
+	// IndexStateAnnotation tracks the state of index assignment
+	IndexStateAnnotation = "infrastructure.cluster.x-k8s.io/index-state"
+
+	// PVCOwnerAnnotation is used to track which machine owns a PVC
+	PVCOwnerAnnotation = "infrastructure.cluster.x-k8s.io/pvc-owner"
+)
+
+// IndexState defines the possible states of index assignment
+type IndexState string
+
+const (
+	// IndexStateReserved means the index has been reserved but not yet assigned
+	IndexStateReserved IndexState = "reserved"
+	// IndexStateAssigned means the index has been successfully assigned to the machine
+	IndexStateAssigned IndexState = "assigned"
+	// IndexStateReleasing means the machine is being deleted and releasing its index
+	IndexStateReleasing IndexState = "releasing"
 )
 
 // VirtualMachineTemplateSpec defines the desired state of the kubevirt VM.
@@ -39,9 +60,81 @@ type VirtualMachineTemplateSpec struct {
 	Spec kubevirtv1.VirtualMachineSpec `json:"spec,omitempty" valid:"required"`
 }
 
+// VolumeRetainPolicy defines the policy for retaining PVCs
+type VolumeRetainPolicy string
+
+const (
+	// RetainPolicyDelete means PVCs will be deleted when the machine is deleted
+	RetainPolicyDelete VolumeRetainPolicy = "Delete"
+	// RetainPolicyRetain means PVCs will be retained when the machine is deleted, surviving upgrades
+	RetainPolicyRetain VolumeRetainPolicy = "Retain"
+)
+
+// IndexStrategy defines how stable indices are assigned to machines
+type IndexStrategy string
+
+const (
+	// IndexStrategyMachineDeployment assigns indices based on position within MachineDeployment
+	IndexStrategyMachineDeployment IndexStrategy = "machinedeployment"
+	// IndexStrategyControlPlane assigns indices based on position within KubeadmControlPlane
+	IndexStrategyControlPlane IndexStrategy = "controlplane"
+	// IndexStrategyManual allows manual index specification
+	IndexStrategyManual IndexStrategy = "manual"
+)
+
+// VolumeClaimTemplate defines a template for creating PersistentVolumeClaims
+type VolumeClaimTemplate struct {
+	// Standard object metadata
+	// +optional
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	// Spec defines the desired characteristics of a volume requested by a machine
+	Spec corev1.PersistentVolumeClaimSpec `json:"spec"`
+
+	// NamingPattern defines the pattern for generating PVC names
+	// Supports placeholders: {cluster}, {role}, {volume}, {index}
+	// Example: "cluster-{role}-{volume}-{index}" -> "prod-worker-data-0"
+	// +optional
+	NamingPattern string `json:"namingPattern,omitempty"`
+
+	// RetainPolicy defines whether the PVC should be retained across machine replacements
+	// +kubebuilder:default=Delete
+	// +kubebuilder:validation:Enum=Delete;Retain
+	// +optional
+	RetainPolicy VolumeRetainPolicy `json:"retainPolicy,omitempty"`
+}
+
+// PersistentNamingConfig defines configuration for stable PVC naming
+type PersistentNamingConfig struct {
+	// UseStableIndices enables StatefulSet-like stable indexing for PVC names
+	// +kubebuilder:default=false
+	// +optional
+	UseStableIndices bool `json:"useStableIndices,omitempty"`
+
+	// IndexStrategy defines how indices are assigned to machines
+	// +kubebuilder:default=machinedeployment
+	// +kubebuilder:validation:Enum=machinedeployment;controlplane;manual
+	// +optional
+	IndexStrategy IndexStrategy `json:"indexStrategy,omitempty"`
+
+	// ManualIndex allows manual specification of machine index when IndexStrategy is "manual"
+	// +optional
+	ManualIndex *int `json:"manualIndex,omitempty"`
+}
+
 // KubevirtMachineSpec defines the desired state of KubevirtMachine.
 type KubevirtMachineSpec struct {
 	VirtualMachineTemplate VirtualMachineTemplateSpec `json:"virtualMachineTemplate,omitempty"`
+
+	// VolumeClaimTemplates is a list of templates for creating PersistentVolumeClaims
+	// These volumes will be attached to the VM and can survive machine replacements
+	// when RetainPolicy is set to "Retain"
+	// +optional
+	VolumeClaimTemplates []VolumeClaimTemplate `json:"volumeClaimTemplates,omitempty"`
+
+	// PersistentNaming defines configuration for stable PVC naming across machine replacements
+	// +optional
+	PersistentNaming *PersistentNamingConfig `json:"persistentNaming,omitempty"`
 
 	// ProviderID TBD what to use for Kubevirt
 	// +optional
