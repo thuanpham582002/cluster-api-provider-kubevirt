@@ -226,7 +226,7 @@ func (m *Machine) Create(ctx gocontext.Context) error {
 	
 	// Step 3: Attach PVCs to VM if they exist
 	if len(m.pvcs) > 0 {
-		attachPersistentVolumeClaims(virtualMachine, m.pvcs)
+		attachPersistentVolumeClaims(virtualMachine, m.pvcs, m.machineContext.KubevirtMachine.Spec.VolumeClaimTemplates)
 		m.machineContext.Logger.Info("Attached PVCs to VM", "count", len(m.pvcs))
 	}
 

@@ -4372,6 +4372,11 @@ spec:
                     metadata:
                       description: Standard object metadata
                       type: object
+                    mountPoint:
+                      description: |-
+                        MountPoint defines the mount point for VirtioFS filesystems
+                        Only used when Type is "filesystem", ignored for "block" volumes
+                      type: string
                     namingPattern:
                       description: |-
                         NamingPattern defines the pattern for generating PVC names
@@ -4584,6 +4589,13 @@ spec:
                             PersistentVolume backing this claim.
                           type: string
                       type: object
+                    type:
+                      default: block
+                      description: Type defines the volume type for device attachment
+                      enum:
+                      - block
+                      - filesystem
+                      type: string
                   required:
                   - spec
                   type: object

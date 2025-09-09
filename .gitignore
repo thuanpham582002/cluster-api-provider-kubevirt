@@ -5,3 +5,5 @@ bin/
 .idea/
 infrastructure-components.yaml
 _artifacts
+.claude-flow/
+build-multiarch.sh

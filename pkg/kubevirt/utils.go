@@ -265,7 +265,8 @@ func generatePVCName(ctx *context.MachineContext, template infrav1.VolumeClaimTe
 }
 
 // attachPersistentVolumeClaims attaches existing PVCs to VirtualMachine template
-func attachPersistentVolumeClaims(vm *kubevirtv1.VirtualMachine, pvcs []*corev1.PersistentVolumeClaim) {
+// Supports both block storage (disks) and VirtioFS (filesystems)
+func attachPersistentVolumeClaims(vm *kubevirtv1.VirtualMachine, pvcs []*corev1.PersistentVolumeClaim, templates []infrav1.VolumeClaimTemplate) {
 	if len(pvcs) == 0 {
 		return
 	}
@@ -287,15 +288,36 @@ func attachPersistentVolumeClaims(vm *kubevirtv1.VirtualMachine, pvcs []*corev1.
 		}
 		vm.Spec.Template.Spec.Volumes = append(vm.Spec.Template.Spec.Volumes, volume)
 
-		// Add disk to VM template
-		disk := kubevirtv1.Disk{
-			Name: volumeName,
-			DiskDevice: kubevirtv1.DiskDevice{
-				Disk: &kubevirtv1.DiskTarget{
-					Bus: "virtio",
-				},
-			},
+		// Determine volume type from template (default to block for backward compatibility)
+		volumeType := infrav1.VolumeTypeBlock
+		if i < len(templates) && templates[i].Type != "" {
+			volumeType = templates[i].Type
 		}
-		vm.Spec.Template.Spec.Domain.Devices.Disks = append(vm.Spec.Template.Spec.Domain.Devices.Disks, disk)
+
+		// Add device based on volume type
+		switch volumeType {
+		case infrav1.VolumeTypeFilesystem:
+			// Add VirtioFS filesystem device
+			filesystemName := fmt.Sprintf("pvc-fs-%d", i)
+			filesystem := kubevirtv1.Filesystem{
+				Name:     filesystemName,
+				Virtiofs: &kubevirtv1.VirtiofsVolumeSource{},
+			}
+			vm.Spec.Template.Spec.Domain.Devices.Filesystems = append(vm.Spec.Template.Spec.Domain.Devices.Filesystems, filesystem)
+
+		case infrav1.VolumeTypeBlock:
+			fallthrough
+		default:
+			// Add traditional block disk device
+			disk := kubevirtv1.Disk{
+				Name: volumeName,
+				DiskDevice: kubevirtv1.DiskDevice{
+					Disk: &kubevirtv1.DiskTarget{
+						Bus: "virtio",
+					},
+				},
+			}
+			vm.Spec.Template.Spec.Domain.Devices.Disks = append(vm.Spec.Template.Spec.Domain.Devices.Disks, disk)
+		}
 	}
 }

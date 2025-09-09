@@ -70,6 +70,16 @@ const (
 	RetainPolicyRetain VolumeRetainPolicy = "Retain"
 )
 
+// VolumeType defines the type of volume for device attachment
+type VolumeType string
+
+const (
+	// VolumeTypeBlock indicates a block storage volume (traditional disk)
+	VolumeTypeBlock VolumeType = "block"
+	// VolumeTypeFilesystem indicates a VirtioFS filesystem volume
+	VolumeTypeFilesystem VolumeType = "filesystem"
+)
+
 // IndexStrategy defines how stable indices are assigned to machines
 type IndexStrategy string
 
@@ -102,6 +112,17 @@ type VolumeClaimTemplate struct {
 	// +kubebuilder:validation:Enum=Delete;Retain
 	// +optional
 	RetainPolicy VolumeRetainPolicy `json:"retainPolicy,omitempty"`
+
+	// Type defines the volume type for device attachment
+	// +kubebuilder:default=block
+	// +kubebuilder:validation:Enum=block;filesystem
+	// +optional
+	Type VolumeType `json:"type,omitempty"`
+
+	// MountPoint defines the mount point for VirtioFS filesystems
+	// Only used when Type is "filesystem", ignored for "block" volumes
+	// +optional
+	MountPoint string `json:"mountPoint,omitempty"`
 }
 
 // PersistentNamingConfig defines configuration for stable PVC naming
