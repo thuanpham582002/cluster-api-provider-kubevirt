@@ -20,6 +20,8 @@ import (
 	gocontext "context"
 	"fmt"
 	"regexp"
+	"sort"
+	"strconv"
 	"time"
 
 	"github.com/pkg/errors"
@@ -29,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
+	"k8s.io/client-go/util/retry"
 	clusterv1 "sigs.k8s.io/cluster-api/api/v1beta1"
 	capierrors "sigs.k8s.io/cluster-api/errors"
 	"sigs.k8s.io/cluster-api/util"
@@ -67,6 +70,7 @@ type KubevirtMachineReconciler struct {
 // +kubebuilder:rbac:groups=kubevirt.io,resources=virtualmachines;,verbs=get;create;update;patch;delete
 // +kubebuilder:rbac:groups=kubevirt.io,resources=virtualmachineinstances;,verbs=get;delete
 // +kubebuilder:rbac:groups=cdi.kubevirt.io,resources=datavolumes;,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
 
 // Reconcile handles KubevirtMachine events.
 func (r *KubevirtMachineReconciler) Reconcile(goctx gocontext.Context, req ctrl.Request) (_ ctrl.Result, rerr error) {
@@ -198,6 +202,14 @@ func (r *KubevirtMachineReconciler) reconcileNormal(ctx *context.MachineContext)
 		ctx.Logger.Info("Waiting for Machine.Spec.Bootstrap.DataSecretName...")
 		conditions.MarkFalse(ctx.KubevirtMachine, infrav1.VMProvisionedCondition, infrav1.WaitingForBootstrapDataReason, clusterv1.ConditionSeverityInfo, "")
 		return ctrl.Result{}, nil
+	}
+
+	// Handle stable index assignment for volumeClaimTemplates
+	if len(ctx.KubevirtMachine.Spec.VolumeClaimTemplates) > 0 {
+		if err := r.ensureStableIndex(ctx.Context, ctx.KubevirtMachine); err != nil {
+			ctx.Logger.Error(err, "Failed to assign stable index")
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, err
+		}
 	}
 
 	// Fetch SSH keys to be used for cluster nodes, and update bootstrap script cloud-init with public key
@@ -489,6 +501,177 @@ func (r *KubevirtMachineReconciler) reconcileDelete(ctx *context.MachineContext)
 	}
 
 	return ctrl.Result{}, nil
+}
+
+// ensureStableIndex assigns a stable index to the machine for volumeClaimTemplates
+func (r *KubevirtMachineReconciler) ensureStableIndex(ctx gocontext.Context, machine *infrav1.KubevirtMachine) error {
+	// Check if machine already has a stable index assigned
+	if indexStr, exists := machine.Annotations[infrav1.StableIndexAnnotation]; exists {
+		if _, err := strconv.Atoi(indexStr); err == nil {
+			// Valid index already assigned
+			return nil
+		}
+	}
+
+	// Check if stable indices are enabled
+	if machine.Spec.PersistentNaming == nil || !machine.Spec.PersistentNaming.UseStableIndices {
+		// Stable indices not enabled, skip
+		return nil
+	}
+
+	// Assign a new stable index
+	index, err := r.assignStableIndex(ctx, machine)
+	if err != nil {
+		return errors.Wrap(err, "failed to assign stable index")
+	}
+
+	// Update machine annotations atomically
+	return r.updateMachineIndex(ctx, machine, index)
+}
+
+// assignStableIndex finds and assigns the next available stable index
+func (r *KubevirtMachineReconciler) assignStableIndex(ctx gocontext.Context, machine *infrav1.KubevirtMachine) (int, error) {
+	strategy := infrav1.IndexStrategyMachineDeployment
+	if machine.Spec.PersistentNaming != nil && machine.Spec.PersistentNaming.IndexStrategy != "" {
+		strategy = machine.Spec.PersistentNaming.IndexStrategy
+	}
+
+	switch strategy {
+	case infrav1.IndexStrategyManual:
+		if machine.Spec.PersistentNaming.ManualIndex != nil {
+			return *machine.Spec.PersistentNaming.ManualIndex, nil
+		}
+		return -1, errors.New("manual index strategy specified but no manual index provided")
+
+	case infrav1.IndexStrategyControlPlane:
+		return r.assignControlPlaneIndex(ctx, machine)
+
+	case infrav1.IndexStrategyMachineDeployment:
+		fallthrough
+	default:
+		return r.assignMachineDeploymentIndex(ctx, machine)
+	}
+}
+
+// assignMachineDeploymentIndex assigns index based on MachineDeployment membership
+func (r *KubevirtMachineReconciler) assignMachineDeploymentIndex(ctx gocontext.Context, machine *infrav1.KubevirtMachine) (int, error) {
+	// Get the cluster name for filtering
+	clusterName, exists := machine.Labels[clusterv1.ClusterNameLabel]
+	if !exists {
+		return -1, errors.New("machine missing cluster name label")
+	}
+
+	// Get MachineDeployment name from machine labels
+	mdName, exists := machine.Labels[clusterv1.MachineDeploymentNameLabel]
+	if !exists {
+		return -1, errors.New("machine missing MachineDeployment name label")
+	}
+
+	// List all machines in the same MachineDeployment
+	machineList := &clusterv1.MachineList{}
+	err := r.List(ctx, machineList, client.MatchingLabels{
+		clusterv1.ClusterNameLabel:           clusterName,
+		clusterv1.MachineDeploymentNameLabel: mdName,
+	})
+	if err != nil {
+		return -1, errors.Wrap(err, "failed to list machines in deployment")
+	}
+
+	// Build index usage map
+	indexUsage := make(map[int]string) // index -> machine name
+	for _, m := range machineList.Items {
+		// Get the KubevirtMachine for this machine
+		kubevirtMachine := &infrav1.KubevirtMachine{}
+		if err := r.Get(ctx, types.NamespacedName{
+			Name:      m.Spec.InfrastructureRef.Name,
+			Namespace: m.Spec.InfrastructureRef.Namespace,
+		}, kubevirtMachine); err != nil {
+			continue // Skip if can't find KubevirtMachine
+		}
+
+		if indexStr, exists := kubevirtMachine.Annotations[infrav1.StableIndexAnnotation]; exists {
+			if index, err := strconv.Atoi(indexStr); err == nil {
+				indexUsage[index] = kubevirtMachine.Name
+			}
+		}
+	}
+
+	// Find first available index
+	for i := 0; i < len(machineList.Items)+10; i++ { // +10 buffer for rolling updates
+		if existingMachine, used := indexUsage[i]; !used {
+			return i, nil
+		} else if used && existingMachine != machine.Name {
+			// Check if the existing machine is being deleted
+			existingKubevirtMachine := &infrav1.KubevirtMachine{}
+			if err := r.Get(ctx, types.NamespacedName{Name: existingMachine, Namespace: machine.Namespace}, existingKubevirtMachine); err != nil {
+				if apierrors.IsNotFound(err) {
+					// Machine no longer exists, index is available
+					return i, nil
+				}
+			} else if existingKubevirtMachine.DeletionTimestamp != nil {
+				// Machine is being deleted, index will be available
+				return i, nil
+			}
+		}
+	}
+
+	return -1, errors.New("no available indices found")
+}
+
+// assignControlPlaneIndex assigns index based on KubeadmControlPlane membership
+func (r *KubevirtMachineReconciler) assignControlPlaneIndex(ctx gocontext.Context, machine *infrav1.KubevirtMachine) (int, error) {
+	// Get the cluster name for filtering
+	clusterName, exists := machine.Labels[clusterv1.ClusterNameLabel]
+	if !exists {
+		return -1, errors.New("machine missing cluster name label")
+	}
+
+	// List all control plane machines in the cluster
+	machineList := &clusterv1.MachineList{}
+	err := r.List(ctx, machineList, client.MatchingLabels{
+		clusterv1.ClusterNameLabel:              clusterName,
+		clusterv1.MachineControlPlaneNameLabel: "",
+	})
+	if err != nil {
+		return -1, errors.Wrap(err, "failed to list control plane machines")
+	}
+
+	// Sort machines by creation timestamp for stable ordering
+	sort.Slice(machineList.Items, func(i, j int) bool {
+		return machineList.Items[i].CreationTimestamp.Before(&machineList.Items[j].CreationTimestamp)
+	})
+
+	// Find the position of this machine in the sorted list
+	for i, m := range machineList.Items {
+		if m.Spec.InfrastructureRef.Name == machine.Name {
+			return i, nil
+		}
+	}
+
+	return -1, errors.New("machine not found in control plane machines")
+}
+
+// updateMachineIndex atomically updates the machine's stable index annotation
+func (r *KubevirtMachineReconciler) updateMachineIndex(ctx gocontext.Context, machine *infrav1.KubevirtMachine, index int) error {
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		// Get fresh copy of the machine
+		current := &infrav1.KubevirtMachine{}
+		if err := r.Get(ctx, client.ObjectKeyFromObject(machine), current); err != nil {
+			return err
+		}
+
+		// Initialize annotations if needed
+		if current.Annotations == nil {
+			current.Annotations = make(map[string]string)
+		}
+
+		// Set the stable index annotations
+		current.Annotations[infrav1.StableIndexAnnotation] = strconv.Itoa(index)
+		current.Annotations[infrav1.IndexStateAnnotation] = string(infrav1.IndexStateAssigned)
+
+		// Update the machine
+		return r.Update(ctx, current)
+	})
 }
 
 // SetupWithManager will add watches for this controller.
