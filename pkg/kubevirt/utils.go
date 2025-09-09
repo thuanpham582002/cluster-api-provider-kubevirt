@@ -301,7 +301,7 @@ func attachPersistentVolumeClaims(vm *kubevirtv1.VirtualMachine, pvcs []*corev1.
 			filesystemName := fmt.Sprintf("pvc-fs-%d", i)
 			filesystem := kubevirtv1.Filesystem{
 				Name:     filesystemName,
-				Virtiofs: &kubevirtv1.VirtiofsVolumeSource{},
+				Virtiofs: &kubevirtv1.FilesystemVirtiofs{},
 			}
 			vm.Spec.Template.Spec.Domain.Devices.Filesystems = append(vm.Spec.Template.Spec.Domain.Devices.Filesystems, filesystem)
 
